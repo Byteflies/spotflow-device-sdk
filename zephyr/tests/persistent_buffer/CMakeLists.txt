@@ -19,6 +19,11 @@ target_compile_definitions(app PRIVATE
         CONFIG_SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS=64
 )
 
+# The keep_sent scenario of testcase.yaml sets it.
+if(PB_KEEP_SENT)
+  target_compile_definitions(app PRIVATE CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT=1)
+endif()
+
 target_sources(app PRIVATE
         src/main.c
         ../../src/persistent_buffer/spotflow_persistent_buffer.c

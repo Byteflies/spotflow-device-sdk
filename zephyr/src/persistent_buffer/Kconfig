@@ -28,6 +28,15 @@ config SPOTFLOW_PERSISTENT_BUFFER_FLUSH_INTERVAL_MS
 		a RAM queue is half full and when spotflow_persistent_buffer_flush() is called.
 		A sudden power loss loses at most the messages produced during the last interval.
 
+config SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT
+	bool "Keep sent messages in flash until the space is needed"
+	help
+		By default, a sector is erased once all its messages are sent. With this option,
+		sent messages stay in flash until the ring needs the space for new ones, so that
+		they stay available on the device. Each time the buffer has sent all stored
+		messages, it writes a small mark into the ring. After a reboot, sending resumes
+		after the last mark. Messages sent after the last mark are sent again.
+
 config SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS
 	int "Maximum number of sectors in the persistent buffer partition"
 	default 64

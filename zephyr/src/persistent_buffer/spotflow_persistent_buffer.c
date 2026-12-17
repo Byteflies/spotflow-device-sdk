@@ -124,6 +124,8 @@ struct pb_context {
 	uint8_t rd_session[PB_SESSION_RECORD_MAX_LEN];
 	uint64_t last_sent_run;
 	atomic_t session_restarted;
+	/* Whether messages were sent since the last sent mark was written. */
+	bool sent_since_mark;
 
 	/* Statistics */
 	uint32_t dropped_total;
@@ -153,6 +155,8 @@ static void writer_put(struct pb_writer* w, const uint8_t* data, size_t len);
 static void writer_finish(struct pb_writer* w);
 static int drop_oldest_sector(void);
 static void release_sent_sectors(const struct flash_sector* current);
+static void write_sent_mark(void);
+static void resume_after_last_mark(void);
 static int next_message(uint16_t* len);
 static int read_msg_header(const struct fcb_entry* loc, uint16_t off, uint8_t* kind, uint16_t* len);
 static uint32_t count_messages(const struct fcb_entry* loc, uint16_t from_off);
@@ -221,6 +225,10 @@ int spotflow_pb_init(void)
 	pb.carry_valid = false;
 	reset_reader();
 	pb.last_sent_run = spotflow_session_metadata_get_run_id();
+	pb.sent_since_mark = false;
+	if (IS_ENABLED(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT)) {
+		resume_after_last_mark();
+	}
 
 	atomic_set(&pb.state, SPOTFLOW_PB_STATE_READY);
 	k_mutex_unlock(&pb_lock);
@@ -306,6 +314,9 @@ int spotflow_pb_send_next(void)
 
 	rc = next_message(&len);
 	if (rc == -ENOENT) {
+		if (IS_ENABLED(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT) && pb.sent_since_mark) {
+			write_sent_mark();
+		}
 		k_mutex_unlock(&pb_lock);
 		return 0;
 	}
@@ -363,6 +374,7 @@ int spotflow_pb_send_next(void)
 	if (pb.rd.epoch == epoch) {
 		pb.rd.msg_off += SPOTFLOW_PB_MSG_HEADER_LEN + len;
 	}
+	pb.sent_since_mark = true;
 	k_mutex_unlock(&pb_lock);
 
 	return 1;
@@ -439,6 +451,7 @@ int spotflow_persistent_buffer_clear(void)
 
 	reset_reader();
 	pb.session_written = false;
+	pb.sent_since_mark = false;
 
 	k_mutex_unlock(&pb_lock);
 
@@ -787,7 +800,7 @@ static void writer_init(struct pb_writer* w, const struct fcb_entry* loc)
  * through the carry buffer. */
 static void writer_put(struct pb_writer* w, const uint8_t* data, size_t len)
 {
-	if (w->rc < 0) {
+	if (w->rc < 0 || len == 0) {
 		return;
 	}
 
@@ -843,7 +856,8 @@ static int drop_oldest_sector(void)
 {
 	struct flash_sector* oldest = pb.fcb.f_oldest;
 	bool reader_in_sector = pb.rd.loc.fe_sector == NULL || pb.rd.loc.fe_sector == oldest;
-	uint32_t lost = count_unsent_in_sector(oldest);
+	/* A sector that the reader has moved past holds only sent messages. */
+	uint32_t lost = reader_in_sector ? count_unsent_in_sector(oldest) : 0;
 
 	int rc = fcb_rotate(&pb.fcb);
 
@@ -867,6 +881,10 @@ static int drop_oldest_sector(void)
 /* Erases sectors the sender has moved past. They are never the active sector. */
 static void release_sent_sectors(const struct flash_sector* current)
 {
+	if (IS_ENABLED(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT)) {
+		return;
+	}
+
 	while (pb.fcb.f_oldest != current && pb.fcb.f_oldest != pb.fcb.f_active.fe_sector) {
 		int rc = fcb_rotate(&pb.fcb);
 
@@ -877,8 +895,79 @@ static void release_sent_sectors(const struct flash_sector* current)
 	}
 }
 
+/* Appends a mark saying that every message before it has been sent. Called with the reader at
+ * the end of the ring. */
+static void write_sent_mark(void)
+{
+	pb.sent_since_mark = false;
+
+	int rc = encode_session_record();
+
+	if (rc == 0) {
+		pb.batch[0] = (struct pb_msg){
+			.kind = SPOTFLOW_PB_KIND_SENT,
+			.source = PB_SOURCE_STATIC,
+		};
+		rc = write_batch(1, SPOTFLOW_PB_MSG_HEADER_LEN);
+	}
+	if (rc < 0) {
+		LOG_WRN("Failed to store the position of the sender: %d", rc);
+	}
+}
+
+/* Positions the reader right after the last sent mark, so that the messages sent before a reboot
+ * are not sent again. Without a mark, the reader stays at the oldest message. */
+static void resume_after_last_mark(void)
+{
+	struct fcb_entry loc = { 0 };
+	struct fcb_entry mark = { 0 };
+	uint16_t mark_end = 0;
+
+	/* A mark is the only message of its entry apart from a session record before it. */
+	while (fcb_getnext(&pb.fcb, &loc) == 0) {
+		uint16_t off = 0;
+		uint8_t kind;
+		uint16_t len;
+
+		while (read_msg_header(&loc, off, &kind, &len) == 0) {
+			off += SPOTFLOW_PB_MSG_HEADER_LEN + len;
+			if (kind == SPOTFLOW_PB_KIND_SENT) {
+				mark = loc;
+				mark_end = off;
+			}
+			if (kind != SPOTFLOW_PB_KIND_SESSION) {
+				break;
+			}
+		}
+	}
+
+	if (mark.fe_sector == NULL) {
+		return;
+	}
+
+	/* Read from the start of the mark's sector, to learn the session of the messages that
+	 * follow the mark. */
+	pb.rd.loc = (struct fcb_entry){ .fe_sector = mark.fe_sector };
+
+	while (true) {
+		uint16_t len;
+
+		if (next_message(&len) < 0) {
+			/* Nothing follows the mark. */
+			return;
+		}
+		if (pb.rd.loc.fe_sector != mark.fe_sector ||
+		    pb.rd.loc.fe_elem_off > mark.fe_elem_off ||
+		    (pb.rd.loc.fe_elem_off == mark.fe_elem_off && pb.rd.msg_off >= mark_end)) {
+			return;
+		}
+		pb.rd.msg_off += SPOTFLOW_PB_MSG_HEADER_LEN + len;
+	}
+}
+
 /* Positions the reader at the next log or metric. Session records on the way update the run
- * of the following messages. Returns -ENOENT when the ring holds no more messages. */
+ * of the following messages, and sent marks are skipped. Returns -ENOENT when the ring holds no
+ * more messages. */
 static int next_message(uint16_t* len)
 {
 	while (true) {
@@ -911,6 +1000,10 @@ static int next_message(uint16_t* len)
 			return rc;
 		}
 
+		if (kind == SPOTFLOW_PB_KIND_SENT) {
+			pb.rd.msg_off += SPOTFLOW_PB_MSG_HEADER_LEN + msg_len;
+			continue;
+		}
 		if (kind != SPOTFLOW_PB_KIND_SESSION) {
 			*len = msg_len;
 			return 0;
@@ -951,7 +1044,7 @@ static int read_msg_header(const struct fcb_entry* loc, uint16_t off, uint8_t* k
 	*kind = header[0];
 	*len = sys_get_le16(&header[1]);
 
-	if (*kind < SPOTFLOW_PB_KIND_LOG || *kind > SPOTFLOW_PB_KIND_SESSION ||
+	if (*kind < SPOTFLOW_PB_KIND_LOG || *kind > SPOTFLOW_PB_KIND_SENT ||
 	    off + SPOTFLOW_PB_MSG_HEADER_LEN + *len > loc->fe_data_len) {
 		LOG_WRN("Skipping malformed persistent buffer entry");
 		return -ENOENT;
@@ -969,7 +1062,7 @@ static uint32_t count_messages(const struct fcb_entry* loc, uint16_t from_off)
 	uint16_t len;
 
 	while (read_msg_header(loc, off, &kind, &len) == 0) {
-		if (kind != SPOTFLOW_PB_KIND_SESSION) {
+		if (kind == SPOTFLOW_PB_KIND_LOG || kind == SPOTFLOW_PB_KIND_METRIC) {
 			count++;
 		}
 		off += SPOTFLOW_PB_MSG_HEADER_LEN + len;

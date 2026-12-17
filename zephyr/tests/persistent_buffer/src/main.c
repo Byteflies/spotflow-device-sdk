@@ -436,6 +436,8 @@ ZTEST(persistent_buffer, test_every_sector_starts_with_a_session_record)
 
 ZTEST(persistent_buffer, test_sent_sectors_are_erased)
 {
+	Z_TEST_SKIP_IFDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
 	char text[16];
 	uint32_t written = 0;
 	struct spotflow_persistent_buffer_stats empty = get_stats();
@@ -454,6 +456,95 @@ ZTEST(persistent_buffer, test_sent_sectors_are_erased)
 	/* Only the active sector remains. */
 	zassert_true(stats.bytes_used < empty.bytes_free / 4, "%zu bytes used", stats.bytes_used);
 	zassert_equal(stats.messages_stored, 0);
+}
+
+ZTEST(persistent_buffer, test_sent_messages_are_not_sent_again_after_reboot)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
+	enqueue_log("L1");
+	enqueue_log("L2");
+	zassert_equal(spotflow_pb_persist(), 2);
+	drain();
+
+	reboot(2);
+	enqueue_log("L3");
+	zassert_equal(spotflow_pb_persist(), 1);
+	drain();
+
+	const char* expected[] = { "L1", "L2", "L3" };
+
+	assert_sent(expected, ARRAY_SIZE(expected));
+}
+
+ZTEST(persistent_buffer, test_message_after_the_last_mark_is_sent_with_its_session)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
+	enqueue_log("L1");
+	zassert_equal(spotflow_pb_persist(), 1);
+	drain();
+	enqueue_log("L2");
+	zassert_equal(spotflow_pb_persist(), 1);
+
+	reboot(2);
+	drain();
+
+	const char* expected[] = { "L1", "S1", "L2" };
+
+	assert_sent(expected, ARRAY_SIZE(expected));
+}
+
+ZTEST(persistent_buffer, test_messages_sent_after_the_last_mark_are_sent_again)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
+	enqueue_log("L1");
+	zassert_equal(spotflow_pb_persist(), 1);
+	drain();
+	enqueue_log("L2");
+	enqueue_log("L3");
+	zassert_equal(spotflow_pb_persist(), 2);
+	/* A reboot before everything was sent: no mark covers L2. */
+	zassert_equal(spotflow_pb_send_next(), 1);
+
+	reboot(2);
+	drain();
+
+	const char* expected[] = { "L1", "L2", "S1", "L2", "L3" };
+
+	assert_sent(expected, ARRAY_SIZE(expected));
+}
+
+ZTEST(persistent_buffer, test_sent_messages_are_kept_until_the_space_is_needed)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
+	struct spotflow_persistent_buffer_stats empty = get_stats();
+	size_t total = empty.bytes_used + empty.bytes_free;
+	char text[16];
+	uint32_t written = 0;
+
+	/* Write and send twice the size of the ring, one message at a time. */
+	while (written * 100 < 2 * total) {
+		snprintf(text, sizeof(text), "N%u", written++);
+		enqueue_log_len(text, 100);
+		zassert_equal(spotflow_pb_persist(), 1);
+		drain();
+		zassert_equal(sent_count, 1);
+		sent_count = 0;
+	}
+
+	struct spotflow_persistent_buffer_stats stats = get_stats();
+
+	/* The ring is full of sent messages. Dropping them did not count as dropping messages. */
+	zassert_true(stats.bytes_free < 2 * sector_size(), "%zu bytes free", stats.bytes_free);
+	zassert_equal(stats.messages_stored, 0);
+	zassert_equal(stats.messages_dropped, empty.messages_dropped);
+
+	reboot(2);
+	drain();
+	zassert_equal(sent_count, 0);
 }
 
 ZTEST(persistent_buffer, test_entry_cut_by_power_loss_is_skipped)

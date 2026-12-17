@@ -207,8 +207,11 @@ How it works:
   so the platform attributes them to the run and build that produced them.
 - **Erase on send.** A flash sector is erased once all its messages have been passed to the transport.
   No read position is stored, so after a reboot up to one sector of messages may be sent again.
+- **Keep sent messages.** With `CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT=y`, sent messages stay in flash until the ring needs the space, and no sector is erased on send.
+  Each time the SDK has sent all stored messages, it writes a small mark into the ring.
+  After a reboot, sending resumes after the last mark, so only the messages sent after it are sent again.
 - **Full buffer.** When the ring is full, the oldest sector is dropped.
-  The number of dropped messages is reported as the `spotflow_buffer_dropped_messages` metric.
+  The number of unsent messages dropped is reported as the `spotflow_buffer_dropped_messages` metric.
 - **Fallback.** If the buffer cannot start (for example, on unsupported flash), the SDK logs an error and sends from RAM as if the option were disabled.
 
 To enable the buffer, set `CONFIG_SPOTFLOW_PERSISTENT_BUFFER=y` and add a flash partition labelled `spotflow_buffer_partition` in a devicetree overlay:

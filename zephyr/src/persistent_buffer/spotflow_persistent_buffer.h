@@ -21,12 +21,16 @@ extern "C" {
  * Every sector that holds data of a boot contains that boot's session record before the boot's
  * first message in the sector. A reader starting at any sector start therefore knows the session
  * of every message it reads.
+ * With CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT, a sent mark says that every message before it
+ * has been sent. It is an empty message of kind SPOTFLOW_PB_KIND_SENT, and the only message of its
+ * entry apart from a session record before it.
  */
 #define SPOTFLOW_PB_FORMAT_VERSION 1
 
 #define SPOTFLOW_PB_KIND_LOG 1
 #define SPOTFLOW_PB_KIND_METRIC 2
 #define SPOTFLOW_PB_KIND_SESSION 3
+#define SPOTFLOW_PB_KIND_SENT 4
 
 #define SPOTFLOW_PB_MSG_HEADER_LEN 3
 #define SPOTFLOW_PB_RUN_ID_LEN 8

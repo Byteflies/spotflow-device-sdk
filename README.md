@@ -227,7 +227,7 @@ To enable the buffer, set `CONFIG_SPOTFLOW_PERSISTENT_BUFFER=y` and add a flash 
 On Zephyr 4.5 and newer, also add `compatible = "zephyr,mapped-partition";` to the partition.
 nRF Connect SDK builds that use the Partition Manager need a `spotflow_buffer` partition in `pm_static.yml` instead.
 
-The partition size sets the buffer's capacity. It must span at least two flash sectors (four are recommended, because one sector is always being filled or erased) and at most 64 sectors.
+The partition size sets the buffer's capacity. It must span at least two flash sectors (four are recommended, because one sector is always being filled or erased) and at most `CONFIG_SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS` sectors (64 by default, up to 255).
 The flash write block must be at most 8 bytes, which is the limit of FCB.
 On nRF54L Series devices, whose RRAM uses 16-byte writes by default, set `CONFIG_NRF_RRAM_WRITE_BUFFER_SIZE=0` and `write-block-size = <4>` on the RRAM node.
 See the [nRF54L15 DK files of the BLE sample](zephyr/samples/ble/boards) for a complete example.

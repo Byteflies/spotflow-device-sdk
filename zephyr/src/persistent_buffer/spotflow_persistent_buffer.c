@@ -48,7 +48,7 @@ LOG_MODULE_REGISTER(spotflow_persistent_buffer, CONFIG_SPOTFLOW_MODULE_DEFAULT_L
 
 /* "SFPB" */
 #define PB_MAGIC 0x53465042
-#define PB_MAX_SECTORS 64
+#define PB_MAX_SECTORS CONFIG_SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS
 /* FCB writes its 8-byte sector header in a single flash write. */
 #define PB_MAX_WRITE_ALIGN 8
 #define PB_BATCH_MAX_MSGS 32

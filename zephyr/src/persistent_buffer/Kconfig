@@ -28,6 +28,15 @@ config SPOTFLOW_PERSISTENT_BUFFER_FLUSH_INTERVAL_MS
 		a RAM queue is half full and when spotflow_persistent_buffer_flush() is called.
 		A sudden power loss loses at most the messages produced during the last interval.
 
+config SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS
+	int "Maximum number of sectors in the persistent buffer partition"
+	default 64
+	range 2 255
+	help
+		The buffer keeps the layout of its partition in RAM, 8 bytes per sector on 32-bit
+		targets. Initialization fails if the partition has more sectors than this. FCB
+		supports at most 255 sectors.
+
 config HEAP_MEM_POOL_ADD_SIZE_SPOTFLOW_PERSISTENT_BUFFER
 	int
 	default 2048

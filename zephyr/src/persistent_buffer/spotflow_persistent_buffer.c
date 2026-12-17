@@ -46,6 +46,9 @@ LOG_MODULE_REGISTER(spotflow_persistent_buffer, CONFIG_SPOTFLOW_MODULE_DEFAULT_L
 #endif /* PARTITION_ID */
 #endif /* CONFIG_PARTITION_MANAGER_ENABLED */
 
+BUILD_ASSERT(SPOTFLOW_PERSISTENT_BUFFER_KIND_LOG == SPOTFLOW_PB_KIND_LOG);
+BUILD_ASSERT(SPOTFLOW_PERSISTENT_BUFFER_KIND_METRIC == SPOTFLOW_PB_KIND_METRIC);
+
 /* "SFPB" */
 #define PB_MAGIC 0x53465042
 #define PB_MAX_SECTORS CONFIG_SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS
@@ -162,6 +165,9 @@ static int read_msg_header(const struct fcb_entry* loc, uint16_t off, uint8_t* k
 static uint32_t count_messages(const struct fcb_entry* loc, uint16_t from_off);
 static uint32_t count_unsent_in_sector(const struct flash_sector* sector);
 static struct flash_sector* next_sector(struct flash_sector* sector);
+static int read_sector_id(const struct flash_sector* sector, uint16_t* id);
+static bool is_sent(const struct fcb_entry* loc, uint16_t off);
+static uint32_t ring_index(const struct flash_sector* sector);
 static void add_dropped(uint32_t count);
 static void report_dropped(void);
 
@@ -458,6 +464,120 @@ int spotflow_persistent_buffer_clear(void)
 	if (rc < 0) {
 		LOG_ERR("Failed to clear persistent buffer: %d", rc);
 	}
+
+	return rc;
+}
+
+int spotflow_persistent_buffer_read(struct spotflow_persistent_buffer_cursor* cursor, uint8_t* buf,
+				    size_t buf_size, struct spotflow_persistent_buffer_message* msg)
+{
+	int rc = 0;
+
+	if (cursor == NULL || buf == NULL || msg == NULL) {
+		return -EINVAL;
+	}
+	if (spotflow_pb_get_state() != SPOTFLOW_PB_STATE_READY) {
+		return spotflow_pb_get_state() == SPOTFLOW_PB_STATE_PENDING ? -EAGAIN : -ENODEV;
+	}
+
+	k_mutex_lock(&pb_lock, K_FOREVER);
+
+	struct fcb_entry loc = {
+		.fe_sector = cursor->sector,
+		.fe_elem_off = cursor->elem_off,
+		.fe_data_off = cursor->data_off,
+		.fe_data_len = cursor->data_len,
+	};
+
+	/* An erased or reused sector has another ID, or none. */
+	if (loc.fe_sector != NULL) {
+		uint16_t id = 0;
+
+		rc = read_sector_id(loc.fe_sector, &id);
+		if (rc == -ENOENT || (rc == 0 && id != cursor->sector_id)) {
+			memset(cursor, 0, sizeof(*cursor));
+			rc = -ESPIPE;
+		}
+		if (rc < 0) {
+			goto unlock;
+		}
+	}
+
+	while (true) {
+		if (!cursor->in_entry) {
+			struct fcb_entry next = loc;
+
+			rc = fcb_getnext(&pb.fcb, &next);
+			if (rc == -ENOTSUP || rc == -ENOENT) {
+				rc = -ENOENT;
+				break;
+			}
+			if (rc < 0) {
+				break;
+			}
+			if (next.fe_sector != loc.fe_sector) {
+				rc = read_sector_id(next.fe_sector, &cursor->sector_id);
+				if (rc < 0) {
+					break;
+				}
+			}
+			loc = next;
+			cursor->sector = loc.fe_sector;
+			cursor->elem_off = loc.fe_elem_off;
+			cursor->data_off = loc.fe_data_off;
+			cursor->data_len = loc.fe_data_len;
+			cursor->msg_off = 0;
+			cursor->in_entry = true;
+		}
+
+		uint8_t kind;
+		uint16_t len;
+
+		rc = read_msg_header(&loc, cursor->msg_off, &kind, &len);
+		if (rc == -ENOENT) {
+			cursor->in_entry = false;
+			continue;
+		}
+		if (rc < 0) {
+			break;
+		}
+
+		uint16_t payload_off = cursor->msg_off + SPOTFLOW_PB_MSG_HEADER_LEN;
+
+		if (kind == SPOTFLOW_PB_KIND_SESSION) {
+			uint8_t run_id[SPOTFLOW_PB_RUN_ID_LEN];
+
+			cursor->run_id = 0;
+			if (len > sizeof(run_id)) {
+				rc = fcb_flash_read(&pb.fcb, loc.fe_sector,
+						    loc.fe_data_off + payload_off, run_id,
+						    sizeof(run_id));
+				if (rc < 0) {
+					break;
+				}
+				cursor->run_id = sys_get_le64(run_id);
+			}
+		}
+		if (kind == SPOTFLOW_PB_KIND_LOG || kind == SPOTFLOW_PB_KIND_METRIC) {
+			rc = fcb_flash_read(&pb.fcb, loc.fe_sector, loc.fe_data_off + payload_off,
+					    buf, MIN(len, buf_size));
+			if (rc < 0) {
+				break;
+			}
+			msg->kind = kind;
+			msg->sent = is_sent(&loc, cursor->msg_off);
+			msg->run_id = cursor->run_id;
+			msg->len = len;
+		}
+
+		cursor->msg_off = payload_off + len;
+		if (kind == SPOTFLOW_PB_KIND_LOG || kind == SPOTFLOW_PB_KIND_METRIC) {
+			break;
+		}
+	}
+
+unlock:
+	k_mutex_unlock(&pb_lock);
 
 	return rc;
 }
@@ -1100,6 +1220,53 @@ static struct flash_sector* next_sector(struct flash_sector* sector)
 		sector = &pb.sectors[0];
 	}
 	return sector;
+}
+
+/* FCB numbers its sectors as it starts filling them, and never reuses a number soon. Returns
+ * -ENOENT for a sector that holds no data of this format, such as an erased one. */
+static int read_sector_id(const struct flash_sector* sector, uint16_t* id)
+{
+	uint8_t header[PB_FCB_SECTOR_HEADER_LEN];
+	int rc = flash_area_read(pb.fcb.fap, sector->fs_off, header, sizeof(header));
+
+	if (rc < 0) {
+		return rc;
+	}
+
+	/* Layout of struct fcb_disk_area: 4-byte magic, 1-byte version, pad, 2-byte ID. */
+	if (header[4] != SPOTFLOW_PB_FORMAT_VERSION) {
+		return -ENOENT;
+	}
+	*id = sys_get_le16(&header[6]);
+	return 0;
+}
+
+/* Whether the message at the given entry and offset is before the position of the sender. */
+static bool is_sent(const struct fcb_entry* loc, uint16_t off)
+{
+	if (pb.rd.loc.fe_sector == NULL) {
+		return false;
+	}
+
+	uint32_t msg_sector = ring_index(loc->fe_sector);
+	uint32_t rd_sector = ring_index(pb.rd.loc.fe_sector);
+
+	if (msg_sector != rd_sector) {
+		return msg_sector < rd_sector;
+	}
+	if (loc->fe_elem_off != pb.rd.loc.fe_elem_off) {
+		return loc->fe_elem_off < pb.rd.loc.fe_elem_off;
+	}
+	return !pb.rd.in_entry || off < pb.rd.msg_off;
+}
+
+/* Position of a sector in the ring, counted from the oldest one. */
+static uint32_t ring_index(const struct flash_sector* sector)
+{
+	uint32_t index = sector - pb.sectors;
+	uint32_t oldest = pb.fcb.f_oldest - pb.sectors;
+
+	return (index + pb.sector_cnt - oldest) % pb.sector_cnt;
 }
 
 static void add_dropped(uint32_t count)

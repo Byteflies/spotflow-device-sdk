@@ -189,6 +189,22 @@ static struct spotflow_persistent_buffer_stats get_stats(void)
 	return stats;
 }
 
+/* Reads the next stored message, and its payload as text. */
+static int read_text(struct spotflow_persistent_buffer_cursor* cursor, char* text,
+		     struct spotflow_persistent_buffer_message* msg)
+{
+	uint8_t buf[MAX_SENT_LEN - 1];
+	int rc = spotflow_persistent_buffer_read(cursor, buf, sizeof(buf), msg);
+
+	if (rc == 0) {
+		size_t copy = MIN(msg->len, sizeof(buf));
+
+		memcpy(text, buf, copy);
+		text[copy] = '\0';
+	}
+	return rc;
+}
+
 static size_t sector_size(void)
 {
 	struct flash_sector sectors[64];
@@ -545,6 +561,173 @@ ZTEST(persistent_buffer, test_sent_messages_are_kept_until_the_space_is_needed)
 	reboot(2);
 	drain();
 	zassert_equal(sent_count, 0);
+}
+
+ZTEST(persistent_buffer, test_read_returns_stored_messages_without_sending_them)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+
+	strcpy(pending_heartbeat, "H1");
+	enqueue_log("L1");
+	enqueue_metric("M1");
+	zassert_equal(spotflow_pb_persist(), 3);
+
+	const char* expected[] = { "H1", "M1", "L1" };
+	const uint8_t kinds[] = { SPOTFLOW_PERSISTENT_BUFFER_KIND_METRIC,
+				  SPOTFLOW_PERSISTENT_BUFFER_KIND_METRIC,
+				  SPOTFLOW_PERSISTENT_BUFFER_KIND_LOG };
+
+	for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
+		zassert_ok(read_text(&cursor, text, &msg));
+		zassert_str_equal(text, expected[i]);
+		zassert_equal(msg.kind, kinds[i]);
+		zassert_false(msg.sent);
+		zassert_equal(msg.run_id, 1);
+	}
+	zassert_equal(read_text(&cursor, text, &msg), -ENOENT);
+	zassert_equal(sent_count, 0);
+	zassert_equal(get_stats().messages_stored, 3);
+
+	/* Messages stored after the end was reached are read next. */
+	enqueue_log("L2");
+	zassert_equal(spotflow_pb_persist(), 1);
+	zassert_ok(read_text(&cursor, text, &msg));
+	zassert_str_equal(text, "L2");
+}
+
+ZTEST(persistent_buffer, test_read_tells_which_messages_are_sent)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+
+	enqueue_log("L1");
+	enqueue_log("L2");
+	zassert_equal(spotflow_pb_persist(), 2);
+	zassert_equal(spotflow_pb_send_next(), 1);
+
+	zassert_ok(read_text(&cursor, text, &msg));
+	zassert_str_equal(text, "L1");
+	zassert_true(msg.sent);
+	zassert_ok(read_text(&cursor, text, &msg));
+	zassert_str_equal(text, "L2");
+	zassert_false(msg.sent);
+}
+
+ZTEST(persistent_buffer, test_read_returns_the_run_of_each_boot)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+
+	enqueue_log("L1");
+	zassert_equal(spotflow_pb_persist(), 1);
+	reboot(2);
+	enqueue_log("L2");
+	zassert_equal(spotflow_pb_persist(), 1);
+
+	zassert_ok(read_text(&cursor, text, &msg));
+	zassert_str_equal(text, "L1");
+	zassert_equal(msg.run_id, 1);
+	zassert_ok(read_text(&cursor, text, &msg));
+	zassert_str_equal(text, "L2");
+	zassert_equal(msg.run_id, 2);
+}
+
+ZTEST(persistent_buffer, test_read_cuts_a_long_payload)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	uint8_t buf[4];
+
+	enqueue_log("LONG MESSAGE");
+	zassert_equal(spotflow_pb_persist(), 1);
+
+	zassert_ok(spotflow_persistent_buffer_read(&cursor, buf, sizeof(buf), &msg));
+	zassert_equal(msg.len, strlen("LONG MESSAGE"));
+	zassert_mem_equal(buf, "LONG", sizeof(buf));
+}
+
+ZTEST(persistent_buffer, test_read_restarts_at_the_oldest_message_after_a_drop)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+	uint32_t written = 0;
+	uint32_t dropped_before = get_stats().messages_dropped;
+
+	/* Fill the ring until it drops its oldest sector, where the cursor is. */
+	while (get_stats().messages_dropped == dropped_before) {
+		snprintf(text, sizeof(text), "N%u", written++);
+		enqueue_log_len(text, 100);
+		zassert_equal(spotflow_pb_persist(), 1);
+		if (written == 1) {
+			zassert_ok(read_text(&cursor, text, &msg));
+			zassert_equal(strncmp(text, "N0", 2), 0);
+		}
+	}
+
+	uint32_t dropped = get_stats().messages_dropped - dropped_before;
+
+	zassert_equal(read_text(&cursor, text, &msg), -ESPIPE);
+	zassert_ok(read_text(&cursor, text, &msg));
+
+	char oldest[16];
+
+	snprintf(oldest, sizeof(oldest), "N%u", dropped);
+	zassert_equal(strncmp(text, oldest, strlen(oldest)), 0, "Expected %s, got %s", oldest,
+		      text);
+}
+
+ZTEST(persistent_buffer, test_read_after_clear_restarts)
+{
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+
+	enqueue_log("L1");
+	zassert_equal(spotflow_pb_persist(), 1);
+	zassert_ok(read_text(&cursor, text, &msg));
+
+	zassert_ok(spotflow_persistent_buffer_clear());
+	zassert_equal(read_text(&cursor, text, &msg), -ESPIPE);
+	zassert_equal(read_text(&cursor, text, &msg), -ENOENT);
+}
+
+ZTEST(persistent_buffer, test_read_returns_kept_messages_after_a_reboot)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT);
+
+	struct spotflow_persistent_buffer_cursor cursor = { 0 };
+	struct spotflow_persistent_buffer_message msg;
+	char text[MAX_SENT_LEN];
+	char expected[16];
+	uint32_t written = 0;
+	uint32_t n_read = 0;
+	int rc;
+
+	/* Write and send more than two sectors. */
+	while (get_stats().bytes_used <= sector_size() * 2) {
+		snprintf(text, sizeof(text), "N%u", written++);
+		enqueue_log_len(text, 100);
+		zassert_equal(spotflow_pb_persist(), 1);
+	}
+	drain();
+	zassert_equal(sent_count, written);
+
+	reboot(2);
+
+	while ((rc = read_text(&cursor, text, &msg)) == 0) {
+		snprintf(expected, sizeof(expected), "N%u", n_read++);
+		zassert_equal(strncmp(text, expected, strlen(expected)), 0, "Expected %s, got %s",
+			      expected, text);
+		zassert_true(msg.sent);
+		zassert_equal(msg.run_id, 1);
+	}
+	zassert_equal(rc, -ENOENT);
+	zassert_equal(n_read, written);
 }
 
 ZTEST(persistent_buffer, test_entry_cut_by_power_loss_is_skipped)

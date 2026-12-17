@@ -248,6 +248,9 @@ The application can use the following functions from `<spotflow/persistent_buffe
 - `spotflow_persistent_buffer_flush()` writes all queued RAM messages to flash before returning. Call it from low-battery or shutdown hooks.
 - `spotflow_persistent_buffer_get_stats()` returns the bytes used and free, the number of messages stored and the number of messages dropped since boot.
 - `spotflow_persistent_buffer_clear()` erases all stored messages.
+- `spotflow_persistent_buffer_read()` reads the stored logs and metrics one at a time, oldest first, without changing what is sent.
+  It tells for each message whether it has been sent, and which boot produced it.
+  With `CONFIG_SPOTFLOW_PERSISTENT_BUFFER_KEEP_SENT=y`, it also returns the messages that have been sent, until the ring needs their space.
 
 #### Over-the-air (OTA) updates
 

@@ -1,0 +1,4 @@
+/* 16-byte write blocks, like nRF54L RRAM with its write buffer on. */
+&flash_sim0 {
+	write-block-size = <16>;
+};

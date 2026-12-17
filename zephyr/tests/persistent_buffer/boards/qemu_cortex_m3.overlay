@@ -1,5 +1,4 @@
-/* Simulated flash with 8-byte write blocks (the largest FCB supports) and small sectors, so that
- * tests wrap the ring quickly.
+/* Simulated flash with 8-byte write blocks and small sectors, so that tests wrap the ring quickly.
  */
 / {
 	sim_flash_controller: sim_flash_controller {

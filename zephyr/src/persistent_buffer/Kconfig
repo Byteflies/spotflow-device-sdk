@@ -13,7 +13,9 @@ config SPOTFLOW_PERSISTENT_BUFFER
 		spotflow_buffer partition when the Partition Manager is used. The partition size
 		sets the buffer capacity; use at least four flash sectors.
 
-		The flash write block must be at most 8 bytes. On nRF54L RRAM, set
+		The flash write block must be at most 16 bytes. A block of more than 8 bytes, such
+		as that of nRF54L RRAM, needs Zephyr 4.5 or nRF Connect SDK 3.4 or newer. Their FCB
+		pads its sector header to the write block. With older versions, set
 		CONFIG_NRF_RRAM_WRITE_BUFFER_SIZE=0 and write-block-size = <4> on the RRAM node
 		(see the nrf54l15dk_nrf54l15_cpuapp files of the BLE sample).
 

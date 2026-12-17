@@ -52,8 +52,8 @@ BUILD_ASSERT(SPOTFLOW_PERSISTENT_BUFFER_KIND_METRIC == SPOTFLOW_PB_KIND_METRIC);
 /* "SFPB" */
 #define PB_MAGIC 0x53465042
 #define PB_MAX_SECTORS CONFIG_SPOTFLOW_PERSISTENT_BUFFER_MAX_SECTORS
-/* FCB writes its 8-byte sector header in a single flash write. */
-#define PB_MAX_WRITE_ALIGN 8
+/* The largest flash write block that FCB supports. */
+#define PB_MAX_WRITE_ALIGN 16
 #define PB_BATCH_MAX_MSGS 32
 /* Size of FCB's on-flash sector header (struct fcb_disk_area). */
 #define PB_FCB_SECTOR_HEADER_LEN 8
@@ -582,8 +582,9 @@ unlock:
 	return rc;
 }
 
-/* FCB writes its 8-byte sector header in one write, so it only works on flash whose write block
- * is at most 8 bytes. The nRF54L RRAM driver uses 16-byte blocks by default. */
+/* FCB pads its 8-byte sector header to the write block, up to 16 bytes. Before Zephyr 4.5 and
+ * nRF Connect SDK 3.4, it wrote the header in a single write, which fails on blocks of more than
+ * 8 bytes, such as the 16-byte blocks of nRF54L RRAM. The buffer then fails to initialize. */
 static int check_write_block_size(void)
 {
 	const struct flash_area* fa;

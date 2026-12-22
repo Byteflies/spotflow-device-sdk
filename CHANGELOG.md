@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+### Added
+* Added an opt-in Zephyr persistent buffer (`CONFIG_SPOTFLOW_PERSISTENT_BUFFER`) that stores logs, metrics and heartbeats in a flash partition before they are sent, so they survive reboots and power loss while the device is offline. Buffered data is sent with the session metadata of the boot that produced it.
+* Added Zephyr BLE sample support for the Nordic nRF54L15 DK, with the persistent buffer enabled.
+
 ## [1.0.0] - 2026-11-23
 ### Added
 * Added Zephyr OTA updates through a trusted BLE gateway, including resumable artifact

@@ -1,5 +1,7 @@
 #include "spotflow_log_backend.h"
 
+#include <spotflow/log_backend.h>
+
 #include <zephyr/logging/log.h>
 #include <zephyr/logging/log_backend.h>
 #include <zephyr/logging/log_ctrl.h>
@@ -74,6 +76,12 @@ void spotflow_log_backend_try_set_runtime_filter(uint32_t level)
 	LOG_INF("Runtime filter set to %d for all sources", level);
 
 #endif /* CONFIG_SPOTFLOW_LOG_BACKEND_SET_RUNTIME_FILTERING */
+}
+
+uint32_t spotflow_log_backend_get_dropped_count(void)
+{
+	/* The logging thread updates the count. A read of one word needs no lock. */
+	return (uint32_t)spotflow_log_ctx.dropped_backend_count;
 }
 
 static void init(const struct log_backend* const backend)

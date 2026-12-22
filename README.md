@@ -122,6 +122,10 @@ flowchart LR
 
 BLE currently supports logs, metrics, and cloud configuration. Coredumps are currently sent only over MQTT.
 
+The logging backend keeps the encoded messages in a RAM queue of `CONFIG_SPOTFLOW_LOG_BACKEND_QUEUE_SIZE` messages.
+When the queue is full, it drops the oldest message.
+`spotflow_log_backend_get_dropped_count()` from `<spotflow/log_backend.h>` returns the number of log messages dropped since boot.
+
 #### Configuration
 
 Most properties of the device SDK are currently configured in build time using Kconfig - see the help text of each option for more information.
